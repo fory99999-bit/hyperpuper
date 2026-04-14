@@ -1,0 +1,869 @@
+Конечно! Вот полная веб-панель — один скрипт, вставляете в SSH:
+
+```bash
+cat << 'WEBSETUP' > /tmp/install_web.sh
+#!/bin/bash
+set -e
+
+PROJECT_DIR="$HOME/hyperliquid-copybot"
+cd "$PROJECT_DIR"
+
+echo "🌐 Устанавливаю веб-панель..."
+
+mkdir -p web/templates
+
+# ══════════════════════════════════════════════════
+# Обновляем requirements.txt
+# ══════════════════════════════════════════════════
+cat > requirements.txt << 'EOF'
+hyperliquid-python-sdk>=0.4.0
+eth-account>=0.9.0
+pyyaml>=6.0
+requests>=2.31.0
+cryptography>=41.0.0
+flask>=3.0.0
+EOF
+
+pip3 install -r requirements.txt
+
+# ══════════════════════════════════════════════════
+# Обновляем config.yaml — добавляем web-настройки
+# ══════════════════════════════════════════════════
+cat > config.yaml << 'EOF'
+encrypted_key_file: "secret.enc"
+target_wallet: "0xТАРГЕТ_АДРЕС_ЦЕЛИ"
+my_wallet: "0xВАШ_ОСНОВНОЙ_КОШЕЛЁК"
+poll_interval_sec: 2
+slippage_pct: 0.05
+max_leverage: 50
+min_order_usd: 10
+use_testnet: false
+whitelist: []
+blacklist: []
+log_level: "INFO"
+
+# ── Веб-панель ──
+web_password: "changeme123"
+web_port: 8080
+EOF
+
+# ══════════════════════════════════════════════════
+# web/__init__.py
+# ══════════════════════════════════════════════════
+cat > web/__init__.py << 'EOF'
+"""Web dashboard for CopyBot."""
+EOF
+
+# ══════════════════════════════════════════════════
+# web/manager.py — управление ботом из веб-панели
+# ══════════════════════════════════════════════════
+cat > web/manager.py << 'EOF'
+"""Менеджер бота: запуск/остановка в отдельном потоке + хранение состояния."""
+
+import threading
+import logging
+import time
+from collections import deque
+from typing import Optional, List
+from datetime import datetime
+
+from hyperliquid.info import Info
+from hyperliquid.exchange import Exchange
+from hyperliquid.utils import constants
+
+from bot.utils import BotConfig, PositionSnapshot
+from bot.monitor import WalletMonitor
+from bot.copytrader import CopyTrader
+
+
+class MemoryLogHandler(logging.Handler):
+    """Хранит последние N записей лога в памяти для веб-панели."""
+
+    def __init__(self, capacity=300):
+        super().__init__()
+        self.buffer = deque(maxlen=capacity)
+
+    def emit(self, record):
+        self.buffer.append({
+            "time": datetime.fromtimestamp(record.created).strftime("%H:%M:%S"),
+            "level": record.levelname,
+            "message": record.getMessage(),
+        })
+
+    def get_logs(self) -> List[dict]:
+        return list(self.buffer)
+
+
+class BotManager:
+    def __init__(self, config: BotConfig, account, my_address: str):
+        self.config = config
+        self.account = account
+        self.my_address = my_address
+
+        self._thread: Optional[threading.Thread] = None
+        self._running = False
+        self._trader: Optional[CopyTrader] = None
+
+        self.status = "stopped"
+        self.start_time: Optional[datetime] = None
+        self.error: Optional[str] = None
+        self.trades_count = 0
+
+        # Hyperliquid
+        base_url = (
+            constants.TESTNET_API_URL if config.use_testnet
+            else constants.MAINNET_API_URL
+        )
+        self.info = Info(base_url, skip_ws=True)
+
+        if config.my_wallet and config.my_wallet.lower() != account.address.lower():
+            self.exchange = Exchange(account, base_url, account_address=config.my_wallet)
+        else:
+            self.exchange = Exchange(account, base_url)
+
+        self.monitor = WalletMonitor(self.info, config.target_wallet)
+
+        # Лог-хендлер в память
+        self.log_handler = MemoryLogHandler(capacity=300)
+        fmt = logging.Formatter(
+            "%(asctime)s | %(levelname)-7s | %(message)s",
+            datefmt="%H:%M:%S",
+        )
+        self.log_handler.setFormatter(fmt)
+
+        bot_logger = logging.getLogger("copybot")
+        bot_logger.addHandler(self.log_handler)
+
+    def get_status(self) -> dict:
+        try:
+            target_equity = self.monitor.get_account_value()
+            my_equity = self.monitor.get_account_value(self.my_address)
+        except Exception:
+            target_equity = 0.0
+            my_equity = 0.0
+
+        ratio = my_equity / target_equity if target_equity > 0 else 0
+
+        uptime = None
+        if self.start_time and self._running:
+            delta = datetime.now() - self.start_time
+            hours, remainder = divmod(int(delta.total_seconds()), 3600)
+            minutes, seconds = divmod(remainder, 60)
+            uptime = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+        return {
+            "status": self.status,
+            "running": self._running,
+            "uptime": uptime,
+            "target_wallet": self.config.target_wallet[:8] + "..." + self.config.target_wallet[-6:],
+            "my_wallet": self.my_address[:8] + "..." + self.my_address[-6:],
+            "target_equity": round(target_equity, 2),
+            "my_equity": round(my_equity, 2),
+            "ratio": round(ratio, 6),
+            "error": self.error,
+            "trades_count": self.trades_count,
+        }
+
+    def get_positions(self) -> dict:
+        try:
+            target_pos = self.monitor.get_positions()
+            my_pos = self.monitor.get_positions(self.my_address)
+        except Exception:
+            target_pos = {}
+            my_pos = {}
+
+        def to_dict(p: PositionSnapshot) -> dict:
+            return {
+                "coin": p.coin,
+                "side": p.side,
+                "size": p.size,
+                "entry_px": round(p.entry_px, 2),
+                "leverage": p.leverage,
+                "unrealized_pnl": round(p.unrealized_pnl, 2),
+                "notional": round(p.notional, 2),
+                "margin_used": round(p.margin_used, 2),
+            }
+
+        return {
+            "target": [to_dict(p) for p in target_pos.values()],
+            "mine": [to_dict(p) for p in my_pos.values()],
+            "target_total_pnl": round(sum(p.unrealized_pnl for p in target_pos.values()), 2),
+            "my_total_pnl": round(sum(p.unrealized_pnl for p in my_pos.values()), 2),
+        }
+
+    def get_logs(self) -> list:
+        return self.log_handler.get_logs()
+
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self.status = "running"
+        self.start_time = datetime.now()
+        self.error = None
+
+        self._trader = CopyTrader(
+            info=self.info,
+            exchange=self.exchange,
+            config=self.config,
+            my_address=self.my_address,
+        )
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+        self.status = "stopped"
+        if self._thread:
+            self._thread.join(timeout=10)
+        self._thread = None
+        self._trader = None
+
+    def _run_loop(self):
+        logger = logging.getLogger("copybot")
+        logger.info("🚀 CopyBot запущен из веб-панели")
+
+        self._trader._take_startup_snapshot()
+
+        while self._running:
+            try:
+                self._trader.sync_once()
+            except Exception as e:
+                logger.exception(f"Ошибка: {e}")
+                self.error = str(e)
+            time.sleep(self.config.poll_interval_sec)
+
+        logger.info("⛔ CopyBot остановлен")
+EOF
+
+# ══════════════════════════════════════════════════
+# web/app.py — Flask-приложение
+# ══════════════════════════════════════════════════
+cat > web/app.py << 'EOF'
+"""Flask web dashboard."""
+
+import os
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify
+from functools import wraps
+
+app = Flask(__name__, template_folder="templates")
+app.secret_key = os.urandom(32)
+
+manager = None
+web_password = None
+
+
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not session.get("authenticated"):
+            if request.path.startswith("/api/"):
+                return jsonify({"error": "unauthorized"}), 401
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+    return decorated
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = None
+    if request.method == "POST":
+        if request.form.get("password") == web_password:
+            session["authenticated"] = True
+            return redirect(url_for("dashboard"))
+        error = "Неверный пароль"
+    return render_template("login.html", error=error)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/")
+@login_required
+def dashboard():
+    return render_template("dashboard.html")
+
+
+@app.route("/api/status")
+@login_required
+def api_status():
+    return jsonify(manager.get_status())
+
+
+@app.route("/api/positions")
+@login_required
+def api_positions():
+    return jsonify(manager.get_positions())
+
+
+@app.route("/api/logs")
+@login_required
+def api_logs():
+    return jsonify(manager.get_logs())
+
+
+@app.route("/api/bot/start", methods=["POST"])
+@login_required
+def api_start():
+    manager.start()
+    return jsonify({"ok": True, "status": "started"})
+
+
+@app.route("/api/bot/stop", methods=["POST"])
+@login_required
+def api_stop():
+    manager.stop()
+    return jsonify({"ok": True, "status": "stopped"})
+EOF
+
+# ══════════════════════════════════════════════════
+# web/templates/login.html
+# ══════════════════════════════════════════════════
+cat > web/templates/login.html << 'EOF'
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CopyBot — Вход</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}
+.login-box{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:40px;width:380px;text-align:center}
+.login-box h1{font-size:28px;margin-bottom:8px}
+.login-box .sub{color:#8b949e;margin-bottom:30px;font-size:14px}
+input[type=password]{width:100%;padding:12px 16px;background:#0d1117;border:1px solid #30363d;border-radius:8px;color:#e6edf3;font-size:16px;margin-bottom:16px;outline:none}
+input[type=password]:focus{border-color:#58a6ff}
+button{width:100%;padding:12px;background:#238636;border:none;border-radius:8px;color:#fff;font-size:16px;cursor:pointer;font-weight:600}
+button:hover{background:#2ea043}
+.error{background:#f8514926;border:1px solid #f85149;color:#f85149;padding:10px;border-radius:8px;margin-bottom:16px;font-size:14px}
+.icon{font-size:48px;margin-bottom:16px}
+</style>
+</head>
+<body>
+<div class="login-box">
+    <div class="icon">⚡</div>
+    <h1>HyperCopyBot</h1>
+    <p class="sub">Введите пароль для доступа к панели</p>
+    {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <form method="POST">
+        <input type="password" name="password" placeholder="Пароль" autofocus required>
+        <button type="submit">Войти</button>
+    </form>
+</div>
+</body>
+</html>
+EOF
+
+# ══════════════════════════════════════════════════
+# web/templates/dashboard.html
+# ══════════════════════════════════════════════════
+cat > web/templates/dashboard.html << 'DASHEOF'
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HyperCopyBot Dashboard</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;min-height:100vh}
+
+/* ── Header ── */
+header{background:#161b22;border-bottom:1px solid #30363d;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+.hdr-left{display:flex;align-items:center;gap:16px}
+.hdr-left h1{font-size:20px;font-weight:700}
+.hdr-right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.badge{padding:4px 12px;border-radius:20px;font-size:13px;font-weight:600}
+.badge-green{background:#238636;color:#fff}
+.badge-red{background:#da3633;color:#fff}
+.badge-gray{background:#30363d;color:#8b949e}
+.meta{color:#8b949e;font-size:13px}
+.btn{padding:8px 16px;border:none;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;transition:all .15s}
+.btn-start{background:#238636;color:#fff}
+.btn-start:hover:not(:disabled){background:#2ea043}
+.btn-stop{background:#da3633;color:#fff}
+.btn-stop:hover:not(:disabled){background:#f85149}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.btn-logout{background:#30363d;color:#e6edf3;text-decoration:none;padding:8px 16px;border-radius:8px;font-size:13px;font-weight:600}
+.btn-logout:hover{background:#484f58}
+
+/* ── Main ── */
+.container{max-width:1400px;margin:0 auto;padding:20px 24px}
+
+/* ── Cards ── */
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:24px}
+.card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:20px}
+.card-label{color:#8b949e;font-size:12px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px}
+.card-value{font-size:24px;font-weight:700}
+.card-value.green{color:#3fb950}
+.card-value.red{color:#f85149}
+
+/* ── Tables ── */
+.tables{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:24px}
+@media(max-width:1000px){.tables{grid-template-columns:1fr}}
+.tbl-section{background:#161b22;border:1px solid #30363d;border-radius:12px;overflow:hidden}
+.tbl-header{padding:16px 20px;border-bottom:1px solid #30363d;display:flex;align-items:center;justify-content:space-between}
+.tbl-header h2{font-size:15px;font-weight:600}
+.tbl-pnl{font-size:15px;font-weight:700}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;padding:10px 16px;font-size:12px;color:#8b949e;text-transform:uppercase;letter-spacing:.5px;background:#0d1117;border-bottom:1px solid #30363d}
+td{padding:10px 16px;font-size:14px;border-bottom:1px solid #21262d}
+tr:last-child td{border-bottom:none}
+.coin{font-weight:700;color:#58a6ff}
+.side-long{color:#3fb950;font-weight:600}
+.side-short{color:#f85149;font-weight:600}
+.pnl-green{color:#3fb950}
+.pnl-red{color:#f85149}
+.empty{text-align:center;color:#484f58;padding:30px 16px!important;font-style:italic}
+
+/* ── Logs ── */
+.logs-section{background:#161b22;border:1px solid #30363d;border-radius:12px;overflow:hidden}
+.logs-header{padding:16px 20px;border-bottom:1px solid #30363d;display:flex;align-items:center;justify-content:space-between}
+.logs-header h2{font-size:15px;font-weight:600}
+#log-container{height:300px;overflow-y:auto;padding:12px 16px;font-family:'SF Mono',SFMono-Regular,Consolas,'Liberation Mono',Menlo,monospace;font-size:12px;line-height:1.7;background:#010409}
+.log-line{white-space:pre-wrap;word-break:break-all}
+.log-info{color:#8b949e}
+.log-warn{color:#d29922}
+.log-error{color:#f85149}
+
+/* ── Scrollbar ── */
+::-webkit-scrollbar{width:8px}
+::-webkit-scrollbar-track{background:#0d1117}
+::-webkit-scrollbar-thumb{background:#30363d;border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:#484f58}
+
+/* ── Connection indicator ── */
+.conn{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.conn-ok{background:#3fb950}
+.conn-err{background:#f85149}
+</style>
+</head>
+<body>
+
+<header>
+    <div class="hdr-left">
+        <h1>⚡ HyperCopyBot</h1>
+        <span id="status-badge" class="badge badge-gray">● Загрузка...</span>
+    </div>
+    <div class="hdr-right">
+        <span class="meta"><span class="conn conn-ok" id="conn-dot"></span>Обновлено: <span id="last-update">—</span></span>
+        <button class="btn btn-start" id="btn-start" onclick="startBot()" disabled>▶ Старт</button>
+        <button class="btn btn-stop" id="btn-stop" onclick="stopBot()" disabled>⏹ Стоп</button>
+        <a href="/logout" class="btn-logout">Выйти</a>
+    </div>
+</header>
+
+<div class="container">
+
+    <!-- Карточки -->
+    <div class="cards">
+        <div class="card">
+            <div class="card-label">Мой баланс</div>
+            <div class="card-value" id="my-equity">—</div>
+        </div>
+        <div class="card">
+            <div class="card-label">Баланс цели</div>
+            <div class="card-value" id="target-equity">—</div>
+        </div>
+        <div class="card">
+            <div class="card-label">Мой uPnL</div>
+            <div class="card-value" id="my-total-pnl">—</div>
+        </div>
+        <div class="card">
+            <div class="card-label">Коэффициент</div>
+            <div class="card-value" id="ratio">—</div>
+        </div>
+        <div class="card">
+            <div class="card-label">Аптайм</div>
+            <div class="card-value" id="uptime">—</div>
+        </div>
+    </div>
+
+    <!-- Таблицы позиций -->
+    <div class="tables">
+        <div class="tbl-section">
+            <div class="tbl-header">
+                <h2>📎 Позиции цели</h2>
+                <span class="tbl-pnl" id="target-pnl">—</span>
+            </div>
+            <table>
+                <thead><tr><th>Монета</th><th>Сторона</th><th>Размер</th><th>Вход</th><th>Плечо</th><th>Объём</th><th>uPnL</th></tr></thead>
+                <tbody id="target-table"><tr><td colspan="7" class="empty">Загрузка...</td></tr></tbody>
+            </table>
+        </div>
+        <div class="tbl-section">
+            <div class="tbl-header">
+                <h2>🤖 Мои позиции</h2>
+                <span class="tbl-pnl" id="my-pnl">—</span>
+            </div>
+            <table>
+                <thead><tr><th>Монета</th><th>Сторона</th><th>Размер</th><th>Вход</th><th>Плечо</th><th>Объём</th><th>uPnL</th></tr></thead>
+                <tbody id="my-table"><tr><td colspan="7" class="empty">Загрузка...</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Логи -->
+    <div class="logs-section">
+        <div class="logs-header">
+            <h2>📋 Логи</h2>
+            <label style="color:#8b949e;font-size:13px;cursor:pointer">
+                <input type="checkbox" id="autoscroll" checked onchange="logsAutoScroll=this.checked"> Автоскролл
+            </label>
+        </div>
+        <div id="log-container"></div>
+    </div>
+
+</div>
+
+<script>
+let logsAutoScroll = true;
+
+async function fetchJSON(url) {
+    try {
+        const r = await fetch(url);
+        if (r.redirected || r.status === 401) { window.location.href = '/login'; return null; }
+        return await r.json();
+    } catch(e) {
+        document.getElementById('conn-dot').className = 'conn conn-err';
+        return null;
+    }
+}
+
+async function refresh() {
+    const [status, positions, logs] = await Promise.all([
+        fetchJSON('/api/status'),
+        fetchJSON('/api/positions'),
+        fetchJSON('/api/logs'),
+    ]);
+
+    if (status) updateStatus(status);
+    if (positions) updatePositions(positions);
+    if (logs) updateLogs(logs);
+
+    document.getElementById('conn-dot').className = 'conn conn-ok';
+    document.getElementById('last-update').textContent = new Date().toLocaleTimeString();
+}
+
+function updateStatus(d) {
+    const b = document.getElementById('status-badge');
+    b.textContent = d.running ? '● Работает' : '● Остановлен';
+    b.className = 'badge ' + (d.running ? 'badge-green' : 'badge-red');
+
+    document.getElementById('my-equity').textContent = '$' + d.my_equity.toLocaleString('en-US', {minimumFractionDigits:2});
+    document.getElementById('target-equity').textContent = '$' + d.target_equity.toLocaleString('en-US', {minimumFractionDigits:2});
+    document.getElementById('ratio').textContent = d.ratio > 0 ? d.ratio.toFixed(4) : '—';
+    document.getElementById('uptime').textContent = d.uptime || '—';
+
+    document.getElementById('btn-start').disabled = d.running;
+    document.getElementById('btn-stop').disabled = !d.running;
+}
+
+function updatePositions(d) {
+    renderTable('target-table', d.target);
+    renderTable('my-table', d.mine);
+
+    setPnl('target-pnl', d.target_total_pnl);
+    setPnl('my-pnl', d.my_total_pnl);
+    setPnl('my-total-pnl', d.my_total_pnl);
+    document.getElementById('my-total-pnl').textContent = fmtPnl(d.my_total_pnl);
+}
+
+function renderTable(id, positions) {
+    const tbody = document.getElementById(id);
+    if (!positions || positions.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">Нет открытых позиций</td></tr>';
+        return;
+    }
+    tbody.innerHTML = positions.map(p => {
+        const sideClass = p.side === 'long' ? 'side-long' : 'side-short';
+        const sideLabel = p.side === 'long' ? '▲ Long' : '▼ Short';
+        const pnlClass = p.unrealized_pnl >= 0 ? 'pnl-green' : 'pnl-red';
+        return '<tr>'
+            + '<td class="coin">' + p.coin + '</td>'
+            + '<td class="' + sideClass + '">' + sideLabel + '</td>'
+            + '<td>' + Math.abs(p.size) + '</td>'
+            + '<td>$' + p.entry_px.toLocaleString('en-US') + '</td>'
+            + '<td>' + p.leverage + 'x</td>'
+            + '<td>$' + p.notional.toLocaleString('en-US') + '</td>'
+            + '<td class="' + pnlClass + '">' + fmtPnl(p.unrealized_pnl) + '</td>'
+            + '</tr>';
+    }).join('');
+}
+
+function fmtPnl(v) {
+    if (v == null) return '—';
+    const sign = v >= 0 ? '+' : '';
+    return sign + '$' + v.toFixed(2);
+}
+
+function setPnl(id, v) {
+    const el = document.getElementById(id);
+    el.textContent = fmtPnl(v);
+    el.className = (v >= 0 ? 'tbl-pnl pnl-green' : 'tbl-pnl pnl-red');
+}
+
+function updateLogs(logs) {
+    const c = document.getElementById('log-container');
+    c.innerHTML = logs.map(l => {
+        let cls = 'log-info';
+        if (l.level === 'WARNING') cls = 'log-warn';
+        if (l.level === 'ERROR' || l.level === 'CRITICAL') cls = 'log-error';
+        return '<div class="log-line ' + cls + '">' + l.time + ' | ' + l.level + ' | ' + l.message + '</div>';
+    }).join('');
+    if (logsAutoScroll) c.scrollTop = c.scrollHeight;
+}
+
+async function startBot() {
+    document.getElementById('btn-start').disabled = true;
+    await fetch('/api/bot/start', {method:'POST'});
+    setTimeout(refresh, 500);
+}
+
+async function stopBot() {
+    document.getElementById('btn-stop').disabled = true;
+    await fetch('/api/bot/stop', {method:'POST'});
+    setTimeout(refresh, 500);
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+DASHEOF
+
+# ══════════════════════════════════════════════════
+# Обновляем bot/utils.py — добавляем web-поля
+# ══════════════════════════════════════════════════
+cat > bot/utils.py << 'EOF'
+"""Утилиты и общие хелперы."""
+
+import logging
+import yaml
+from pathlib import Path
+from dataclasses import dataclass, field
+
+
+def setup_logging(level: str = "INFO") -> logging.Logger:
+    log_dir = Path("logs")
+    log_dir.mkdir(exist_ok=True)
+
+    logger = logging.getLogger("copybot")
+    logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+
+    fmt = logging.Formatter(
+        "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    ch = logging.StreamHandler()
+    ch.setFormatter(fmt)
+    logger.addHandler(ch)
+
+    fh = logging.FileHandler(log_dir / "copybot.log", encoding="utf-8")
+    fh.setFormatter(fmt)
+    logger.addHandler(fh)
+
+    return logger
+
+
+@dataclass
+class BotConfig:
+    target_wallet: str
+    my_wallet: str = ""
+    encrypted_key_file: str = "secret.enc"
+    poll_interval_sec: float = 2.0
+    slippage_pct: float = 0.05
+    max_leverage: int = 50
+    min_order_usd: float = 10.0
+    use_testnet: bool = False
+    whitelist: list = field(default_factory=list)
+    blacklist: list = field(default_factory=list)
+    log_level: str = "INFO"
+    web_password: str = "changeme123"
+    web_port: int = 8080
+
+    @classmethod
+    def from_yaml(cls, path: str = "config.yaml") -> "BotConfig":
+        with open(path, "r") as f:
+            data = yaml.safe_load(f)
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
+
+@dataclass
+class PositionSnapshot:
+    coin: str
+    size: float
+    entry_px: float
+    leverage: float
+    unrealized_pnl: float = 0.0
+    margin_used: float = 0.0
+
+    @property
+    def side(self) -> str:
+        if self.size > 0:
+            return "long"
+        elif self.size < 0:
+            return "short"
+        return "flat"
+
+    @property
+    def notional(self) -> float:
+        return abs(self.size * self.entry_px)
+EOF
+
+# ══════════════════════════════════════════════════
+# run_web.py — точка входа
+# ══════════════════════════════════════════════════
+cat > run_web.py << 'EOF'
+#!/usr/bin/env python3
+"""
+Запуск веб-панели CopyBot.
+Расшифровывает ключ при старте, затем поднимает Flask + менеджер бота.
+"""
+
+import sys
+import os
+from eth_account import Account
+
+from bot.utils import BotConfig, setup_logging
+from bot.crypto import decrypt_private_key, prompt_password
+from web.app import app
+from web.manager import BotManager
+import web.app as web_app
+
+
+def main():
+    config_path = sys.argv[1] if len(sys.argv) > 1 else "config.yaml"
+    config = BotConfig.from_yaml(config_path)
+
+    logger = setup_logging(config.log_level)
+    logger.info(f"Загружен конфиг из {config_path}")
+
+    # ── Расшифровка ключа ──
+    try:
+        env_password = os.environ.get("HL_PASSWORD")
+        if env_password:
+            private_key = decrypt_private_key(env_password, config.encrypted_key_file)
+        else:
+            password = prompt_password(confirm=False)
+            private_key = decrypt_private_key(password, config.encrypted_key_file)
+    except ValueError as e:
+        print(f"❌ {e}")
+        sys.exit(1)
+    except FileNotFoundError as e:
+        print(f"❌ {e}")
+        sys.exit(1)
+
+    logger.info("🔓 Ключ расшифрован")
+
+    account = Account.from_key(private_key)
+    agent_address = account.address
+
+    if config.my_wallet:
+        my_address = config.my_wallet
+    else:
+        my_address = agent_address
+
+    del private_key
+
+    logger.info(f"Адрес API-ключа:   {agent_address}")
+    logger.info(f"Основной кошелёк:  {my_address}")
+
+    # ── Менеджер бота ──
+    manager = BotManager(config, account, my_address)
+    web_app.manager = manager
+    web_app.web_password = config.web_password
+
+    # ── Flask ──
+    port = config.web_port
+    logger.info(f"🌐 Веб-панель: http://0.0.0.0:{port}")
+    logger.info(f"   Пароль: {'*' * len(config.web_password)}")
+    print()
+    print(f"  ╔══════════════════════════════════════════════╗")
+    print(f"  ║  🌐 Панель: http://ВАШ_IP:{port}            ║")
+    print(f"  ║  Пароль: из config.yaml → web_password       ║")
+    print(f"  ╚══════════════════════════════════════════════╝")
+    print()
+
+    app.run(host="0.0.0.0", port=port, debug=False)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+
+echo ""
+echo "════════════════════════════════════════════════"
+echo "✅ Веб-панель установлена!"
+echo "════════════════════════════════════════════════"
+echo ""
+echo "  1. Отредактируйте конфиг:"
+echo "     nano $PROJECT_DIR/config.yaml"
+echo "     → target_wallet, my_wallet, web_password"
+echo ""
+echo "  2. Запустите:"
+echo "     cd $PROJECT_DIR"
+echo "     screen -S copybot"
+echo "     python3 run_web.py"
+echo ""
+echo "  3. Откройте в браузере:"
+echo "     http://IP_СЕРВЕРА:8080"
+echo ""
+
+WEBSETUP
+
+bash /tmp/install_web.sh
+rm /tmp/install_web.sh
+```
+
+---
+
+## После установки
+
+```bash
+# 1. Впишите адреса и пароль для панели
+nano ~/hyperliquid-copybot/config.yaml
+```
+
+Главные строки в конфиге:
+```yaml
+target_wallet: "0xАДРЕС_ЦЕЛИ"
+my_wallet: "0xВАШ_КОШЕЛЁК"
+web_password: "ваш_надёжный_пароль"
+web_port: 8080
+```
+
+```bash
+# 2. Запустите в screen
+cd ~/hyperliquid-copybot
+screen -S copybot
+python3 run_web.py
+
+# Введите пароль от ключа → панель поднимется
+# Ctrl+A, D — отсоединиться
+```
+
+```bash
+# 3. Откройте порт (если используете фаервол)
+sudo ufw allow 8080
+```
+
+**4. Откройте в браузере:** `http://IP_ВАШЕГО_СЕРВЕРА:8080`
+
+---
+
+## Что на панели
+
+| Раздел | Описание |
+|---|---|
+| **Карточки сверху** | Баланс, PnL, коэффициент копирования, аптайм |
+| **Позиции цели** | Все открытые позиции отслеживаемого кошелька |
+| **Мои позиции** | Ваши скопированные позиции |
+| **▶ Старт / ⏹ Стоп** | Запуск и остановка бота прямо из браузера |
+| **Логи** | Лог бота в реальном времени (обновление каждые 3 сек) |
